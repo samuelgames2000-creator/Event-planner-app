@@ -2,23 +2,27 @@ import { useState } from "react";
 import {
   KeyboardAvoidingView,
   Platform,
-  Pressable,
-  SafeAreaView,
   ScrollView,
   StatusBar,
   StyleSheet,
-  Text,
-  TextInput,
-  View,
 } from "react-native";
+import {
+  ThemedPressable as Pressable,
+  ThemedSafeAreaView as SafeAreaView,
+  ThemedText as Text,
+  ThemedTextInput as TextInput,
+  ThemedView as View,
+  useAppTheme,
+} from "./Theme";
 
 type AuthMode = "signup" | "signin";
 
 export default function LoginScreen({
-  onPreviewSchedule,
+  onPreviewApp,
 }: {
-  onPreviewSchedule: () => void;
+  onPreviewApp: () => void;
 }) {
+  const { darkMode } = useAppTheme();
   const [mode, setMode] = useState<AuthMode>("signin");
   const [name, setName] = useState("");
   const [phoneNumber, setPhoneNumber] = useState("");
@@ -63,7 +67,7 @@ export default function LoginScreen({
 
   return (
     <SafeAreaView style={styles.screen}>
-      <StatusBar barStyle="dark-content" />
+      <StatusBar barStyle={darkMode ? "light-content" : "dark-content"} />
       <KeyboardAvoidingView
         behavior={Platform.OS === "ios" ? "padding" : undefined}
         style={styles.keyboardArea}
@@ -291,11 +295,11 @@ export default function LoginScreen({
           </Text>
           <Pressable
             accessibilityRole="button"
-            onPress={onPreviewSchedule}
+            onPress={onPreviewApp}
             style={styles.previewButton}
           >
             <Text style={styles.previewButtonText}>
-              Skip sign-in and preview schedule
+              Preview Gather without signing in
             </Text>
           </Pressable>
         </ScrollView>
