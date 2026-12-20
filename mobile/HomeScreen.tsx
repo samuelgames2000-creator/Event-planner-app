@@ -14,11 +14,14 @@ import {
 } from "./Theme";
 
 export type AppSection = "social" | "settings" | "events";
-type HomeDestination = AppSection | "schedule";
+export type HomeDestination = AppSection | "schedule";
 
 export type AppNotification = {
   id: string;
   eventId?: string;
+  eventChatId?: string;
+  availabilityRequestId?: string;
+  destination?: HomeDestination;
   icon: string;
   title: string;
   description: string;
@@ -30,6 +33,7 @@ export type AppNotification = {
 export const initialPreviewNotifications: AppNotification[] = [
   {
     id: "availability",
+    destination: "schedule",
     icon: "◷",
     title: "Availability requested",
     description: "Jamie wants your availability for the cabin weekend.",
@@ -49,6 +53,7 @@ export const initialPreviewNotifications: AppNotification[] = [
   },
   {
     id: "reminder",
+    destination: "schedule",
     icon: "!",
     title: "A quick reminder",
     description: "Update your availability for this weekend.",
@@ -59,7 +64,9 @@ export const initialPreviewNotifications: AppNotification[] = [
 ];
 
 type HomeScreenProps = {
+  onOpenProfile: (profileId: string) => void;
   onOpenSection: (section: HomeDestination) => void;
+  onOpenNotification: (notification: AppNotification) => void;
   notifications: AppNotification[];
   currentProfile: { id: string; name: string; email: string };
   profiles: { id: string; name: string; email: string }[];
@@ -109,7 +116,9 @@ const homeOptions: {
 ];
 
 export default function HomeScreen({
+  onOpenProfile,
   onOpenSection,
+  onOpenNotification,
   notifications,
   currentProfile,
   profiles,
@@ -158,6 +167,17 @@ export default function HomeScreen({
             </Text>
           </View>
           <Text style={styles.profileSwitcherChevron}>⌄</Text>
+        </Pressable>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`View ${currentProfile.name}'s profile`}
+          onPress={() => onOpenProfile(currentProfile.id)}
+          style={({ pressed }) => [
+            styles.viewOwnProfileButton,
+            pressed && styles.optionPressed,
+          ]}
+        >
+          <Text style={styles.viewOwnProfileText}>View my profile</Text>
         </Pressable>
 
         <Text style={styles.eyebrow}>YOUR PLANS, TOGETHER</Text>
@@ -238,7 +258,18 @@ export default function HomeScreen({
               </View>
               {notifications.map((notification, index) => (
                 <View key={notification.id}>
-                  <View style={styles.notificationRow}>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={`${notification.title}. ${notification.description}`}
+                    onPress={() => {
+                      setNotificationsVisible(false);
+                      onOpenNotification(notification);
+                    }}
+                    style={({ pressed }) => [
+                      styles.notificationRow,
+                      pressed && styles.optionPressed,
+                    ]}
+                  >
                     <View
                       style={[
                         styles.notificationIcon,
@@ -267,7 +298,7 @@ export default function HomeScreen({
                         {notification.description}
                       </Text>
                     </View>
-                  </View>
+                  </Pressable>
                   {index < notifications.length - 1 && (
                     <View style={styles.notificationDivider} />
                   )}
@@ -443,7 +474,7 @@ const styles = StyleSheet.create({
     borderRadius: 18,
     paddingHorizontal: 15,
     paddingVertical: 9,
-    marginBottom: 24,
+    marginBottom: 4,
   },
   profileSwitcherCopy: {
     flex: 1,
@@ -465,6 +496,18 @@ const styles = StyleSheet.create({
     fontSize: 23,
     fontWeight: "800",
     paddingHorizontal: 5,
+  },
+  viewOwnProfileButton: {
+    alignSelf: "flex-end",
+    marginBottom: 24,
+    paddingHorizontal: 8,
+    paddingVertical: 6,
+  },
+  viewOwnProfileText: {
+    color: "#087E79",
+    fontSize: 13,
+    fontWeight: "800",
+    textDecorationLine: "underline",
   },
   brandPill: {
     alignSelf: "flex-start",

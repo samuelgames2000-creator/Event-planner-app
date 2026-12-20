@@ -13,6 +13,7 @@ import {
   ThemedView as View,
   useAppTheme,
 } from "./Theme";
+import ProfileNameLink from "./ProfileNameLink";
 
 type SocialSection = "home" | "add" | "suggested";
 
@@ -86,6 +87,7 @@ export const initialIncomingRequestIdsByProfile: Record<string, string[]> = {
 };
 
 type SocialScreenProps = {
+  onOpenProfile: (profileId: string) => void;
   onBack: () => void;
   currentProfileId: string;
   profiles: SocialProfile[];
@@ -100,6 +102,7 @@ type SocialScreenProps = {
 };
 
 export default function SocialScreen({
+  onOpenProfile,
   onBack,
   currentProfileId,
   profiles,
@@ -397,7 +400,12 @@ export default function SocialScreen({
                     </Text>
                   </View>
                   <View style={styles.friendCopy}>
-                    <Text style={styles.requestName}>{friend.name}</Text>
+                    <ProfileNameLink
+                      name={friend.name}
+                      onOpenProfile={onOpenProfile}
+                      profileId={friend.id}
+                      textStyle={styles.requestName}
+                    />
                     <Text style={styles.requestNote}>{friend.note}</Text>
                   </View>
                   <Pressable
@@ -496,7 +504,12 @@ export default function SocialScreen({
                         </Text>
                       </View>
                       <View style={styles.directoryCopy}>
-                        <Text style={styles.requestName}>{profile.name}</Text>
+                        <ProfileNameLink
+                          name={profile.name}
+                          onOpenProfile={onOpenProfile}
+                          profileId={profile.id}
+                          textStyle={styles.requestName}
+                        />
                         <Text style={styles.requestNote}>{profile.note}</Text>
                       </View>
                       <Pressable

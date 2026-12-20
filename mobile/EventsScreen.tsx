@@ -6,6 +6,7 @@ import {
   BackHandler,
   Image,
   KeyboardAvoidingView,
+  Modal,
   Platform,
   ScrollView,
   StatusBar,
@@ -14,6 +15,8 @@ import {
 import { createMonthDays, dateKey, parseDateKey } from "./calendarUtils";
 import { getNextOccurrence } from "./eventUtils";
 import type {
+  AvailabilityPollStatus,
+  AvailabilityRequest,
   EventRsvpStatus,
   PlannedEvent,
   RepeatFrequency,
@@ -26,14 +29,28 @@ import {
   ThemedView as View,
   useAppTheme,
 } from "./Theme";
+import ProfileNameLink from "./ProfileNameLink";
 
 type EventsScreenProps = {
+  onOpenProfile: (profileId: string) => void;
   events: PlannedEvent[];
   activeProfileId: string;
   activeProfileName: string;
   friends: InviteableFriend[];
   suggestedProfiles: InviteableFriend[];
+  availabilityRequests: AvailabilityRequest[];
+  focusedEventId?: string | null;
+  editingEvent?: PlannedEvent | null;
+  initialAction?: "create" | "find-date" | null;
+  initialEventDate?: string | null;
+  onOpenEvent: (eventId: string) => void;
   onCreateEvent: (event: PlannedEvent) => void;
+  onUpdateEvent: (event: PlannedEvent) => void;
+  onCancelEdit: () => void;
+  onInitialActionHandled: () => void;
+  onCreateAvailabilityRequest: (request: AvailabilityRequest) => void;
+  onOpenAvailabilityRequest: (requestId: string, date?: string) => void;
+  onClearEventFocus: () => void;
   onDeleteEvent: (eventId: string) => void;
   onRespondToInvite: (eventId: string, response: EventRsvpStatus) => void;
   onBack: () => void;
@@ -42,8 +59,83 @@ type EventsScreenProps = {
 type EventFilter = "upcoming" | "mine";
 type InviteList = "friends" | "suggested";
 type InviteableFriend = { id: string; name: string };
+type BestDateGroup = { score: number; dates: string[] };
 
 const weekDays = ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"];
+
+function formatPollDate(date: string) {
+  return (
+    parseDateKey(date)?.toLocaleDateString(undefined, {
+      weekday: "short",
+      month: "short",
+      day: "numeric",
+    }) ?? date
+  );
+}
+
+function getPollDates(startDate: string, endDate: string) {
+  const start = parseDateKey(startDate);
+  const end = parseDateKey(endDate);
+  if (!start || !end || end < start) return [];
+
+  const dates: string[] = [];
+  const date = new Date(start);
+  while (date <= end) {
+    dates.push(dateKey(date));
+    date.setDate(date.getDate() + 1);
+  }
+  return dates;
+}
+
+function getBestPollDates(request: AvailabilityRequest) {
+  const statusScore: Record<AvailabilityPollStatus, number> = {
+    available: 2,
+    tbc: 1,
+    unavailable: 0,
+    unset: 0,
+  };
+  const hasResponses = Object.values(request.responses).some((profileDays) =>
+    Object.values(profileDays).some(
+      (dayResponse) =>
+        (dayResponse.morning !== undefined &&
+          dayResponse.morning !== "unset") ||
+        (dayResponse.afternoon !== undefined &&
+          dayResponse.afternoon !== "unset")
+    )
+  );
+  const rankedDates = getPollDates(request.startDate, request.endDate)
+    .map((date) => ({
+      date,
+      score: request.inviteeIds.reduce((total, inviteeId) => {
+        const response = request.responses[inviteeId]?.[date];
+        return (
+          total +
+          statusScore[response?.morning ?? "unset"] +
+          statusScore[response?.afternoon ?? "unset"]
+        );
+      }, 0),
+    }))
+    .sort(
+      (first, second) =>
+        second.score - first.score || first.date.localeCompare(second.date)
+    );
+  const cutoffScore =
+    rankedDates[Math.min(2, rankedDates.length - 1)]?.score;
+  const topDates =
+    cutoffScore === undefined
+      ? []
+      : rankedDates.filter(({ score }) => score >= cutoffScore);
+  const dateGroups = topDates.reduce<BestDateGroup[]>((groups, item) => {
+    const existingGroup = groups.find((group) => group.score === item.score);
+    if (existingGroup) {
+      existingGroup.dates.push(item.date);
+    } else {
+      groups.push({ score: item.score, dates: [item.date] });
+    }
+    return groups;
+  }, []);
+  return { dateGroups, hasResponses };
+}
 
 function parseEventDate(dateText: string, timeText: string) {
   const dateParts = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateText.trim());
@@ -80,25 +172,71 @@ function formatEventDate(timestamp: number) {
   })}`;
 }
 
+function getDefaultAvailabilityRange() {
+  const start = new Date();
+  start.setDate(start.getDate() + 1);
+  start.setHours(0, 0, 0, 0);
+  const end = new Date(start);
+  end.setDate(end.getDate() + 13);
+  return { start, end };
+}
+
 export default function EventsScreen({
+  onOpenProfile,
   events,
   activeProfileId,
   activeProfileName,
   friends,
   suggestedProfiles,
+  availabilityRequests,
+  focusedEventId = null,
+  editingEvent = null,
+  initialAction = null,
+  initialEventDate = null,
+  onOpenEvent,
   onCreateEvent,
+  onUpdateEvent,
+  onCancelEdit,
+  onInitialActionHandled,
+  onCreateAvailabilityRequest,
+  onOpenAvailabilityRequest,
+  onClearEventFocus,
   onDeleteEvent,
   onRespondToInvite,
   onBack,
 }: EventsScreenProps) {
   const { darkMode } = useAppTheme();
+  const [initialAvailabilityRange] = useState(getDefaultAvailabilityRange);
   const [filter, setFilter] = useState<EventFilter>("upcoming");
-  const [showCreateForm, setShowCreateForm] = useState(false);
+  const [showCreateForm, setShowCreateForm] = useState(
+    initialAction === "create"
+  );
+  const [showAvailabilityForm, setShowAvailabilityForm] = useState(
+    initialAction === "find-date"
+  );
+  const [returnToScheduleOnFormBack] = useState(initialAction !== null);
+  const [availabilityTitle, setAvailabilityTitle] = useState("");
+  const [requestStartDate, setRequestStartDate] = useState<Date | null>(() =>
+    initialAction === "find-date" ? initialAvailabilityRange.start : null
+  );
+  const [requestEndDate, setRequestEndDate] = useState<Date | null>(() =>
+    initialAction === "find-date" ? initialAvailabilityRange.end : null
+  );
+  const [showRequestStartPicker, setShowRequestStartPicker] = useState(false);
+  const [showRequestEndPicker, setShowRequestEndPicker] = useState(false);
+  const [availabilityFormMessage, setAvailabilityFormMessage] = useState("");
   const [title, setTitle] = useState("");
-  const [dateText, setDateText] = useState("");
+  const [dateText, setDateText] = useState(initialEventDate ?? "");
   const [timeText, setTimeText] = useState("18:00");
   const [calendarMonth, setCalendarMonth] = useState(
-    () => new Date(new Date().getFullYear(), new Date().getMonth(), 1)
+    () => {
+      const initialDate = parseDateKey(initialEventDate ?? "") ?? new Date();
+      return new Date(
+        initialDate.getFullYear(),
+        initialDate.getMonth(),
+        1
+      );
+    }
   );
   const [showDateCalendar, setShowDateCalendar] = useState(false);
   const [showTimePicker, setShowTimePicker] = useState(false);
@@ -111,18 +249,73 @@ export default function EventsScreen({
   const [inviteList, setInviteList] = useState<InviteList>("friends");
   const [recurrence, setRecurrence] = useState<RepeatFrequency>("none");
   const [formMessage, setFormMessage] = useState("");
+  const [bestDateGroupPopup, setBestDateGroupPopup] = useState<{
+    requestId: string;
+    requestTitle: string;
+    dates: string[];
+  } | null>(null);
+
+  useEffect(() => {
+    if (initialAction) onInitialActionHandled();
+  }, [initialAction, onInitialActionHandled]);
+
+  function prepareEditForm(event: PlannedEvent) {
+    const eventDate = new Date(event.startsAt);
+    const selectableProfiles = [...friends, ...suggestedProfiles];
+    const selectedProfiles = selectableProfiles.filter((profile) =>
+      event.inviteeIds.includes(profile.id)
+    );
+    setTitle(event.title);
+    setDateText(dateKey(eventDate));
+    setTimeText(
+      `${String(eventDate.getHours()).padStart(2, "0")}:${String(
+        eventDate.getMinutes()
+      ).padStart(2, "0")}`
+    );
+    setCalendarMonth(
+      new Date(eventDate.getFullYear(), eventDate.getMonth(), 1)
+    );
+    setLocation(event.location);
+    setCost(event.cost);
+    setDetails(event.details);
+    setPhotoUri(event.photoUri);
+    setSelectedFriendIds(selectedProfiles.map((profile) => profile.id));
+    setInviteesText(event.invitees.slice(event.inviteeIds.length).join(", "));
+    setRecurrence(event.recurrence);
+    setInviteList("friends");
+    setFormMessage("");
+    setShowAvailabilityForm(false);
+    setShowCreateForm(true);
+  }
+
+  useEffect(() => {
+    if (editingEvent) prepareEditForm(editingEvent);
+  }, [editingEvent]);
 
   useEffect(() => {
     const subscription = BackHandler.addEventListener(
       "hardwareBackPress",
       () => {
-        if (showTimePicker) {
+        if (showRequestStartPicker) {
+          setShowRequestStartPicker(false);
+        } else if (showRequestEndPicker) {
+          setShowRequestEndPicker(false);
+        } else if (showTimePicker) {
           setShowTimePicker(false);
         } else if (showDateCalendar) {
           setShowDateCalendar(false);
-        } else if (showCreateForm) {
-          setShowCreateForm(false);
-          setFormMessage("");
+        } else if (showCreateForm || showAvailabilityForm) {
+          if (editingEvent) {
+            onCancelEdit();
+          } else if (returnToScheduleOnFormBack) {
+            onBack();
+          } else {
+            setShowCreateForm(false);
+            setShowAvailabilityForm(false);
+            setFormMessage("");
+          }
+        } else if (focusedEventId) {
+          onClearEventFocus();
         } else {
           onBack();
         }
@@ -131,7 +324,20 @@ export default function EventsScreen({
     );
 
     return () => subscription.remove();
-  }, [onBack, showCreateForm, showDateCalendar, showTimePicker]);
+  }, [
+    onBack,
+    onCancelEdit,
+    editingEvent,
+    showAvailabilityForm,
+    showCreateForm,
+    showDateCalendar,
+    focusedEventId,
+    onClearEventFocus,
+    returnToScheduleOnFormBack,
+    showRequestEndPicker,
+    showRequestStartPicker,
+    showTimePicker,
+  ]);
 
   const now = Date.now();
   const calendarDays = createMonthDays(calendarMonth);
@@ -146,22 +352,31 @@ export default function EventsScreen({
   const visibleEvents = events
     .filter(
       (event) =>
-        event.createdById === activeProfileId ||
-        event.inviteeIds.includes(activeProfileId)
+        focusedEventId
+          ? event.id === focusedEventId
+          : event.createdById === activeProfileId ||
+            event.inviteeIds.includes(activeProfileId)
     )
     .map((event) => ({ event, nextOccurrence: getNextOccurrence(event, now) }))
-    .filter(
-      (item) =>
+    .filter((item) => {
+      if (focusedEventId) return true;
+      return (
         item.nextOccurrence !== null &&
         (filter === "upcoming" ||
           item.event.createdById === activeProfileId)
-    )
+      );
+    })
     .sort(
       (first, second) =>
         (first.nextOccurrence ?? 0) - (second.nextOccurrence ?? 0)
     );
   const visibleInviteProfiles =
     inviteList === "friends" ? friends : suggestedProfiles;
+  const visibleAvailabilityRequests = availabilityRequests.filter(
+    (request) =>
+      request.createdById === activeProfileId ||
+      request.inviteeIds.includes(activeProfileId)
+  );
 
   function resetForm() {
     setTitle("");
@@ -283,7 +498,7 @@ export default function EventsScreen({
     }
   }
 
-  function createEvent() {
+  function saveEvent() {
     const trimmedTitle = title.trim();
     const startsAt = parseEventDate(dateText, timeText);
 
@@ -297,7 +512,10 @@ export default function EventsScreen({
       return;
     }
 
-    if (startsAt <= Date.now()) {
+    if (
+      startsAt <= Date.now() &&
+      (!editingEvent || startsAt !== editingEvent.startsAt)
+    ) {
       setFormMessage("Choose a date and time in the future.");
       return;
     }
@@ -317,24 +535,41 @@ export default function EventsScreen({
     const invitees = Array.from(new Set(allInvitees));
     const responses: Record<string, EventRsvpStatus> = {};
     selectedProfiles.forEach((profile) => {
-      responses[profile.id] = "pending";
+      responses[profile.id] =
+        editingEvent?.responses[profile.id] ?? "pending";
     });
 
-    onCreateEvent({
-      id: `${Date.now()}`,
-      title: trimmedTitle,
-      createdById: activeProfileId,
-      createdByName: activeProfileName,
-      startsAt,
-      location: location.trim(),
-      cost: cost.trim(),
-      details: details.trim(),
-      photoUri,
-      invitees,
-      inviteeIds: selectedProfiles.map((profile) => profile.id),
-      responses,
-      recurrence,
-    });
+    if (editingEvent) {
+      onUpdateEvent({
+        ...editingEvent,
+        title: trimmedTitle,
+        startsAt,
+        location: location.trim(),
+        cost: cost.trim(),
+        details: details.trim(),
+        photoUri,
+        invitees,
+        inviteeIds: selectedProfiles.map((profile) => profile.id),
+        responses,
+        recurrence,
+      });
+    } else {
+      onCreateEvent({
+        id: `${Date.now()}`,
+        title: trimmedTitle,
+        createdById: activeProfileId,
+        createdByName: activeProfileName,
+        startsAt,
+        location: location.trim(),
+        cost: cost.trim(),
+        details: details.trim(),
+        photoUri,
+        invitees,
+        inviteeIds: selectedProfiles.map((profile) => profile.id),
+        responses,
+        recurrence,
+      });
+    }
     resetForm();
     setFilter("upcoming");
     setShowCreateForm(false);
@@ -342,17 +577,104 @@ export default function EventsScreen({
 
   function openCreateForm() {
     resetForm();
+    setShowAvailabilityForm(false);
     setShowCreateForm(true);
   }
 
+  function openAvailabilityForm() {
+    const { start, end } = getDefaultAvailabilityRange();
+    setAvailabilityTitle("");
+    setRequestStartDate(start);
+    setRequestEndDate(end);
+    setSelectedFriendIds([]);
+    setInviteList("friends");
+    setAvailabilityFormMessage("");
+    setShowCreateForm(false);
+    setShowAvailabilityForm(true);
+  }
+
+  function createAvailabilityRequest() {
+    const trimmedTitle = availabilityTitle.trim();
+    const selectedProfiles = [...friends, ...suggestedProfiles].filter(
+      (profile) => selectedFriendIds.includes(profile.id)
+    );
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+
+    if (!trimmedTitle) {
+      setAvailabilityFormMessage("Add a name for what you’re planning.");
+      return;
+    }
+    if (!requestStartDate || !requestEndDate) {
+      setAvailabilityFormMessage("Choose a start and end date.");
+      return;
+    }
+    if (requestStartDate < today || requestEndDate < requestStartDate) {
+      setAvailabilityFormMessage(
+        "Choose a future date range with the end date on or after the start date."
+      );
+      return;
+    }
+    if (!selectedProfiles.length) {
+      setAvailabilityFormMessage("Select at least one person to ask.");
+      return;
+    }
+
+    onCreateAvailabilityRequest({
+      id: `${Date.now()}`,
+      title: trimmedTitle,
+      createdById: activeProfileId,
+      createdByName: activeProfileName,
+      startDate: dateKey(requestStartDate),
+      endDate: dateKey(requestEndDate),
+      inviteeIds: selectedProfiles.map((profile) => profile.id),
+      invitees: selectedProfiles.map((profile) => profile.name),
+      responses: {},
+    });
+    setShowAvailabilityForm(false);
+    setAvailabilityFormMessage("");
+  }
+
+  function handleRequestDateChange(
+    event: { type: string },
+    value: Date | undefined,
+    target: "start" | "end"
+  ) {
+    if (target === "start") setShowRequestStartPicker(false);
+    else setShowRequestEndPicker(false);
+    if (event.type !== "set" || !value) return;
+
+    value.setHours(0, 0, 0, 0);
+    if (target === "start") {
+      setRequestStartDate(value);
+      setRequestEndDate((currentEnd) =>
+        currentEnd && currentEnd < value ? new Date(value) : currentEnd
+      );
+    } else {
+      setRequestEndDate(value);
+    }
+    setAvailabilityFormMessage("");
+  }
+
   function handleBackPress() {
-    if (showTimePicker) {
+    if (showRequestStartPicker) {
+      setShowRequestStartPicker(false);
+    } else if (showRequestEndPicker) {
+      setShowRequestEndPicker(false);
+    } else if (showTimePicker) {
       setShowTimePicker(false);
     } else if (showDateCalendar) {
       setShowDateCalendar(false);
-    } else if (showCreateForm) {
-      setShowCreateForm(false);
-      setFormMessage("");
+    } else if (showCreateForm || showAvailabilityForm) {
+      if (editingEvent) {
+        onCancelEdit();
+      } else if (returnToScheduleOnFormBack) {
+        onBack();
+      } else {
+        setShowCreateForm(false);
+        setShowAvailabilityForm(false);
+        setFormMessage("");
+      }
     } else {
       onBack();
     }
@@ -371,11 +693,25 @@ export default function EventsScreen({
         >
           <Pressable
             accessibilityRole="button"
-            onPress={handleBackPress}
+            onPress={
+              showCreateForm || showAvailabilityForm
+                ? handleBackPress
+                : focusedEventId
+                  ? onClearEventFocus
+                  : handleBackPress
+            }
             style={styles.backButton}
           >
             <Text style={styles.backButtonText}>
-              {showCreateForm ? "‹  Events" : "‹  Home"}
+              {showCreateForm || showAvailabilityForm
+                ? editingEvent
+                  ? "‹  Event"
+                  : returnToScheduleOnFormBack
+                    ? "‹  Schedule"
+                    : "‹  Events"
+                : focusedEventId
+                ? "‹  All events"
+                  : "‹  Home"}
             </Text>
           </Pressable>
 
@@ -389,15 +725,190 @@ export default function EventsScreen({
           </Text>
           <Text style={styles.eyebrow}>MAKE A PLAN</Text>
           <Text style={styles.title}>
-            {showCreateForm ? "Create an event" : "Events"}
+            {showAvailabilityForm
+              ? "Find a date"
+              : showCreateForm
+                ? editingEvent
+                  ? "Edit event"
+                  : "Create an event"
+                : "Events"}
           </Text>
           <Text style={styles.subtitle}>
-            {showCreateForm
-              ? "Add the details and choose who to invite. This preview keeps everything on this device."
-              : "See what’s coming up, from soonest to furthest away."}
+            {showAvailabilityForm
+              ? "Choose a date range and ask people which days work for them."
+              : showCreateForm
+                ? editingEvent
+                  ? "Update the event details and invitees."
+                  : "Add the details and choose who to invite. This preview keeps everything on this device."
+                : "See what’s coming up, from soonest to furthest away."}
           </Text>
 
-          {showCreateForm ? (
+          {showAvailabilityForm ? (
+            <View style={styles.formCard}>
+              <Text style={styles.fieldLabel}>What are you planning?</Text>
+              <TextInput
+                accessibilityLabel="Availability request name"
+                onChangeText={setAvailabilityTitle}
+                placeholder="e.g. Family weekend away"
+                placeholderTextColor="#84939F"
+                returnKeyType="next"
+                style={styles.input}
+                value={availabilityTitle}
+              />
+
+              <Text style={styles.fieldLabel}>Date range</Text>
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => setShowRequestStartPicker(true)}
+                style={styles.pickerButton}
+              >
+                <Text style={styles.pickerButtonText}>
+                  {requestStartDate
+                    ? `From · ${requestStartDate.toLocaleDateString(undefined, {
+                        weekday: "short",
+                        month: "short",
+                        day: "numeric",
+                      })}`
+                    : "Choose start date"}
+                </Text>
+                <Text style={styles.pickerIcon}>▦</Text>
+              </Pressable>
+              {showRequestStartPicker && requestStartDate && (
+                <DateTimePicker
+                  display={Platform.OS === "ios" ? "spinner" : "default"}
+                  minimumDate={todayDate}
+                  mode="date"
+                  onChange={(event, value) =>
+                    handleRequestDateChange(event, value, "start")
+                  }
+                  value={requestStartDate}
+                />
+              )}
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => setShowRequestEndPicker(true)}
+                style={styles.pickerButton}
+              >
+                <Text style={styles.pickerButtonText}>
+                  {requestEndDate
+                    ? `To · ${requestEndDate.toLocaleDateString(undefined, {
+                        weekday: "short",
+                        month: "short",
+                        day: "numeric",
+                      })}`
+                    : "Choose end date"}
+                </Text>
+                <Text style={styles.pickerIcon}>▦</Text>
+              </Pressable>
+              {showRequestEndPicker && requestEndDate && (
+                <DateTimePicker
+                  display={Platform.OS === "ios" ? "spinner" : "default"}
+                  minimumDate={requestStartDate ?? todayDate}
+                  mode="date"
+                  onChange={(event, value) =>
+                    handleRequestDateChange(event, value, "end")
+                  }
+                  value={requestEndDate}
+                />
+              )}
+
+              <Text style={styles.fieldLabel}>Ask people</Text>
+              <View style={styles.inviteTabs}>
+                {(
+                  [
+                    ["friends", "My friends"],
+                    ["suggested", "Suggested"],
+                  ] as [InviteList, string][]
+                ).map(([list, label]) => (
+                  <Pressable
+                    key={list}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: inviteList === list }}
+                    onPress={() => setInviteList(list)}
+                    style={[
+                      styles.inviteTab,
+                      inviteList === list && styles.inviteTabSelected,
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.inviteTabText,
+                        inviteList === list && styles.inviteTabTextSelected,
+                      ]}
+                    >
+                      {label}
+                    </Text>
+                  </Pressable>
+                ))}
+              </View>
+              {visibleInviteProfiles.length ? (
+                <View style={styles.inviteeList}>
+                  {visibleInviteProfiles.map((profile) => {
+                    const selected = selectedFriendIds.includes(profile.id);
+                    return (
+                      <Pressable
+                        key={profile.id}
+                        accessibilityRole="checkbox"
+                        accessibilityState={{ checked: selected }}
+                        onPress={() => toggleFriendInvite(profile.id)}
+                        style={({ pressed }) => [
+                          styles.inviteeOption,
+                          pressed && styles.buttonPressed,
+                        ]}
+                      >
+                        <View
+                          style={[
+                            styles.inviteeCheckbox,
+                            selected && styles.inviteeCheckboxSelected,
+                          ]}
+                        >
+                          <Text
+                            style={[
+                              styles.inviteeCheckboxText,
+                              selected && styles.inviteeCheckboxTextSelected,
+                            ]}
+                          >
+                            {selected ? "✓" : ""}
+                          </Text>
+                        </View>
+                        <Text style={styles.inviteeName}>{profile.name}</Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              ) : (
+                <View style={styles.friendPlaceholder}>
+                  <Text style={styles.friendPlaceholderTitle}>
+                    {inviteList === "friends"
+                      ? "No friends to ask yet"
+                      : "No suggested profiles available"}
+                  </Text>
+                </View>
+              )}
+
+              {availabilityFormMessage ? (
+                <Text accessibilityLiveRegion="polite" style={styles.formMessage}>
+                  {availabilityFormMessage}
+                </Text>
+              ) : null}
+              <Pressable
+                accessibilityRole="button"
+                onPress={createAvailabilityRequest}
+                style={({ pressed }) => [
+                  styles.primaryButton,
+                  pressed && styles.buttonPressed,
+                ]}
+              >
+                <Text style={styles.primaryButtonText}>
+                  Send availability request
+                </Text>
+              </Pressable>
+              <Text style={styles.formNote}>
+                People can mark each day available, maybe, or unavailable.
+                Responses stay in this preview until the app restarts.
+              </Text>
+            </View>
+          ) : showCreateForm ? (
             <View style={styles.formCard}>
               <Text style={styles.fieldLabel}>Event photo (optional)</Text>
               {photoUri ? (
@@ -764,16 +1275,18 @@ export default function EventsScreen({
 
               <Pressable
                 accessibilityRole="button"
-                onPress={createEvent}
+                onPress={saveEvent}
                 style={({ pressed }) => [
                   styles.primaryButton,
                   pressed && styles.buttonPressed,
                 ]}
               >
                 <Text style={styles.primaryButtonText}>
-                  {selectedFriendIds.length || inviteesText.trim()
-                    ? "Create event & invite"
-                    : "Create event"}
+                  {editingEvent
+                    ? "Save event changes"
+                    : selectedFriendIds.length || inviteesText.trim()
+                      ? "Create event & invite"
+                      : "Create event"}
                 </Text>
               </Pressable>
               <Text style={styles.formNote}>
@@ -821,7 +1334,11 @@ export default function EventsScreen({
 
               <View style={styles.listHeading}>
                 <Text style={styles.listTitle}>
-                  {filter === "mine" ? "Created by you" : "Coming up"}
+                  {focusedEventId
+                    ? "From your notification"
+                    : filter === "mine"
+                      ? "Created by you"
+                      : "Coming up"}
                 </Text>
                 <Text style={styles.listHint}>
                   {visibleEvents.length}{" "}
@@ -909,9 +1426,17 @@ export default function EventsScreen({
                             </>
                           ) : (
                             <>
-                              <Text style={styles.eventDetail}>
-                                Invited by {event.createdByName}
-                              </Text>
+                              <View style={styles.eventNameRow}>
+                                <Text style={styles.eventDetail}>
+                                  Invited by{" "}
+                                </Text>
+                                <ProfileNameLink
+                                  name={event.createdByName}
+                                  onOpenProfile={onOpenProfile}
+                                  profileId={event.createdById}
+                                  textStyle={styles.eventDetailProfileName}
+                                />
+                              </View>
                               <Text style={styles.createdLabel}>
                                 {event.responses[activeProfileId] === "accepted"
                                   ? "ACCEPTED"
@@ -957,6 +1482,19 @@ export default function EventsScreen({
                               </View>
                             </>
                           )}
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel={`View details for ${event.title}`}
+                            onPress={() => onOpenEvent(event.id)}
+                            style={({ pressed }) => [
+                              styles.viewEventButton,
+                              pressed && styles.buttonPressed,
+                            ]}
+                          >
+                            <Text style={styles.viewEventButtonText}>
+                              View event details →
+                            </Text>
+                          </Pressable>
                         </View>
                       </View>
                     </View>
@@ -981,13 +1519,244 @@ export default function EventsScreen({
                   </Text>
                 </View>
               )}
+              {visibleAvailabilityRequests.length > 0 && (
+                <>
+                  <View style={styles.listHeading}>
+                    <Text style={styles.listTitle}>Date polls</Text>
+                    <Text style={styles.listHint}>
+                      {visibleAvailabilityRequests.length}{" "}
+                      {visibleAvailabilityRequests.length === 1
+                        ? "request"
+                        : "requests"}
+                    </Text>
+                  </View>
+                  <View style={styles.eventList}>
+                    {visibleAvailabilityRequests.map((request) => {
+                      const isCreator =
+                        request.createdById === activeProfileId;
+                      const dates = getPollDates(
+                        request.startDate,
+                        request.endDate
+                      );
+                      const responsesReceived = Object.values(
+                        request.responses
+                      ).filter((response) =>
+                        Object.values(response).some(
+                          (dayResponse) =>
+                            (dayResponse.morning !== undefined &&
+                              dayResponse.morning !== "unset") ||
+                            (dayResponse.afternoon !== undefined &&
+                              dayResponse.afternoon !== "unset") ||
+                            Boolean(dayResponse.note?.trim())
+                        )
+                      )
+                        .length;
+                      const { dateGroups, hasResponses } =
+                        getBestPollDates(request);
+
+                      return (
+                        <View
+                          key={request.id}
+                          style={styles.availabilityRequestCard}
+                        >
+                          <Text style={styles.eventTitle}>{request.title}</Text>
+                          <Text style={styles.eventDetail}>
+                            {formatPollDate(request.startDate)} –{" "}
+                            {formatPollDate(request.endDate)}
+                          </Text>
+                          {isCreator ? (
+                            <View style={styles.eventNameRow}>
+                              <Text style={styles.eventDetail}>Asked: </Text>
+                              {request.inviteeIds.map((profileId, index) => (
+                                <View
+                                  key={profileId}
+                                  style={styles.eventNameItem}
+                                >
+                                  <ProfileNameLink
+                                    name={request.invitees[index] ?? profileId}
+                                    onOpenProfile={onOpenProfile}
+                                    profileId={profileId}
+                                    textStyle={styles.eventDetailProfileName}
+                                  />
+                                  {index < request.inviteeIds.length - 1 && (
+                                    <Text style={styles.eventDetail}>, </Text>
+                                  )}
+                                </View>
+                              ))}
+                            </View>
+                          ) : (
+                            <View style={styles.eventNameRow}>
+                              <Text style={styles.eventDetail}>
+                                Asked by{" "}
+                              </Text>
+                              <ProfileNameLink
+                                name={request.createdByName}
+                                onOpenProfile={onOpenProfile}
+                                profileId={request.createdById}
+                                textStyle={styles.eventDetailProfileName}
+                              />
+                            </View>
+                          )}
+                          <Text style={styles.pollHint}>
+                            {isCreator
+                              ? `${responsesReceived} of ${request.inviteeIds.length} people responded`
+                              : `${dates.length} days to choose from`}
+                          </Text>
+                          {isCreator && (
+                            <View style={styles.bestDaysSection}>
+                              <Text style={styles.bestDaysHeading}>
+                                Top 3 best days
+                              </Text>
+                              {hasResponses ? (
+                                dateGroups.map((group, index) => (
+                                  <Pressable
+                                    key={`${request.id}-${group.score}`}
+                                    accessibilityRole="button"
+                                    accessibilityLabel={
+                                      group.dates.length > 1
+                                        ? `View ${group.dates.length} tied best dates`
+                                        : `View availability for ${formatPollDate(group.dates[0])}`
+                                    }
+                                    onPress={() => {
+                                      if (group.dates.length > 1) {
+                                        setBestDateGroupPopup({
+                                          requestId: request.id,
+                                          requestTitle: request.title,
+                                          dates: group.dates,
+                                        });
+                                      } else {
+                                        onOpenAvailabilityRequest(
+                                          request.id,
+                                          group.dates[0]
+                                        );
+                                      }
+                                    }}
+                                    style={({ pressed }) => [
+                                      styles.bestDayRow,
+                                      pressed && styles.buttonPressed,
+                                    ]}
+                                  >
+                                    <View style={styles.bestDayRank}>
+                                      <Text style={styles.bestDayRankText}>
+                                        {index + 1}
+                                      </Text>
+                                    </View>
+                                    <Text style={styles.bestDayDate}>
+                                      {group.dates.length > 1
+                                        ? `${group.dates.length} equally matched dates · View`
+                                        : formatPollDate(group.dates[0])}
+                                    </Text>
+                                  </Pressable>
+                                ))
+                              ) : (
+                                <Text style={styles.pollHint}>
+                                  Waiting for availability responses.
+                                </Text>
+                              )}
+                            </View>
+                          )}
+                          <Pressable
+                            accessibilityRole="button"
+                            onPress={() =>
+                              onOpenAvailabilityRequest(request.id)
+                            }
+                            style={({ pressed }) => [
+                              isCreator
+                                ? styles.compactPollCalendarButton
+                                : styles.openPollCalendarButton,
+                              pressed && styles.buttonPressed,
+                            ]}
+                          >
+                            <Text style={styles.openPollCalendarButtonText}>
+                              {isCreator
+                                ? "Full calendar"
+                                : "Open availability calendar"}
+                            </Text>
+                          </Pressable>
+                        </View>
+                      );
+                    })}
+                  </View>
+                </>
+              )}
               <Text style={styles.previewNote}>
                 Events are a preview and aren’t saved or shared yet.
               </Text>
             </>
           )}
         </ScrollView>
+        {!showCreateForm && !showAvailabilityForm && (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Find a date by asking people for availability"
+            onPress={openAvailabilityForm}
+            style={({ pressed }) => [
+              styles.floatingAvailabilityButton,
+              pressed && styles.buttonPressed,
+            ]}
+          >
+            <Text style={styles.floatingAvailabilityIcon}>◷</Text>
+            <Text style={styles.floatingAvailabilityText}>Find a date</Text>
+          </Pressable>
+        )}
       </KeyboardAvoidingView>
+      <Modal
+        animationType="fade"
+        onRequestClose={() => setBestDateGroupPopup(null)}
+        transparent
+        visible={bestDateGroupPopup !== null}
+      >
+        <View style={styles.bestDatesModalRoot}>
+          <Pressable
+            accessibilityLabel="Close tied dates"
+            accessibilityRole="button"
+            onPress={() => setBestDateGroupPopup(null)}
+            style={StyleSheet.absoluteFill}
+          />
+          <View style={styles.bestDatesModalCard}>
+            <Text style={styles.bestDatesModalTitle}>
+              {bestDateGroupPopup?.requestTitle}
+            </Text>
+            <Text style={styles.bestDatesModalDescription}>
+              These dates are equally matched. Tap a date to see everyone’s
+              availability.
+            </Text>
+            <ScrollView
+              contentContainerStyle={styles.bestDatesModalList}
+              style={styles.bestDatesModalScroll}
+            >
+              {bestDateGroupPopup?.dates.map((date) => (
+                <Pressable
+                  key={date}
+                  accessibilityRole="button"
+                  accessibilityLabel={`View availability for ${formatPollDate(date)}`}
+                  onPress={() => {
+                    if (!bestDateGroupPopup) return;
+                    const { requestId } = bestDateGroupPopup;
+                    setBestDateGroupPopup(null);
+                    onOpenAvailabilityRequest(requestId, date);
+                  }}
+                  style={styles.bestDateOption}
+                >
+                  <Text style={styles.bestDateOptionText}>
+                    {formatPollDate(date)}
+                  </Text>
+                  <Text style={styles.bestDateOptionHint}>
+                    See availability →
+                  </Text>
+                </Pressable>
+              ))}
+            </ScrollView>
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => setBestDateGroupPopup(null)}
+              style={styles.bestDatesCloseButton}
+            >
+              <Text style={styles.bestDatesCloseText}>Close</Text>
+            </Pressable>
+          </View>
+        </View>
+      </Modal>
     </SafeAreaView>
   );
 }
@@ -1003,7 +1772,8 @@ const styles = StyleSheet.create({
   content: {
     flexGrow: 1,
     padding: 22,
-    paddingVertical: 26,
+    paddingTop: 26,
+    paddingBottom: 112,
   },
   backButton: {
     alignSelf: "flex-start",
@@ -1084,6 +1854,34 @@ const styles = StyleSheet.create({
   },
   createButton: {
     flex: 1,
+  },
+  floatingAvailabilityButton: {
+    position: "absolute",
+    right: 22,
+    bottom: Platform.OS === "android" ? 72 : 20,
+    minHeight: 54,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 8,
+    backgroundColor: "#C21868",
+    borderRadius: 28,
+    paddingHorizontal: 19,
+    shadowColor: "#4F1733",
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.22,
+    shadowRadius: 8,
+    elevation: 6,
+  },
+  floatingAvailabilityIcon: {
+    color: "#FFFFFF",
+    fontSize: 20,
+    fontWeight: "800",
+  },
+  floatingAvailabilityText: {
+    color: "#FFFFFF",
+    fontSize: 14,
+    fontWeight: "800",
   },
   primaryButtonText: {
     color: "#FFFFFF",
@@ -1375,6 +2173,148 @@ const styles = StyleSheet.create({
     shadowRadius: 8,
     elevation: 2,
   },
+  availabilityRequestCard: {
+    backgroundColor: "#FFFFFF",
+    borderRadius: 23,
+    borderWidth: 1,
+    borderColor: "#B7EAE1",
+    padding: 15,
+    gap: 8,
+    shadowColor: "#3A9D91",
+    shadowOffset: { width: 0, height: 3 },
+    shadowOpacity: 0.08,
+    shadowRadius: 8,
+    elevation: 2,
+  },
+  bestDaysSection: {
+    gap: 7,
+    marginTop: 3,
+  },
+  bestDaysHeading: {
+    color: "#34475A",
+    fontSize: 13,
+    fontWeight: "800",
+  },
+  bestDayRow: {
+    minHeight: 34,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 9,
+  },
+  bestDayRank: {
+    width: 23,
+    height: 23,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: "#D5F7F0",
+    borderRadius: 12,
+  },
+  bestDayRankText: {
+    color: "#087E79",
+    fontSize: 11,
+    fontWeight: "800",
+  },
+  bestDayDate: {
+    color: "#263D52",
+    fontSize: 13,
+    fontWeight: "700",
+  },
+  bestDatesModalRoot: {
+    flex: 1,
+    justifyContent: "center",
+    paddingHorizontal: 22,
+    backgroundColor: "rgba(25, 38, 48, 0.4)",
+  },
+  bestDatesModalCard: {
+    maxHeight: "80%",
+    backgroundColor: "#FFF5FA",
+    borderRadius: 22,
+    padding: 18,
+    gap: 12,
+  },
+  bestDatesModalTitle: {
+    color: "#263D52",
+    fontSize: 19,
+    fontWeight: "900",
+  },
+  bestDatesModalDescription: {
+    color: "#718294",
+    fontSize: 13,
+    lineHeight: 19,
+  },
+  bestDatesModalScroll: {
+    flexGrow: 0,
+    maxHeight: 340,
+  },
+  bestDatesModalList: {
+    gap: 8,
+  },
+  bestDateOption: {
+    minHeight: 45,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 10,
+    backgroundColor: "#FFFFFF",
+    borderRadius: 13,
+    paddingHorizontal: 12,
+  },
+  bestDateOptionText: {
+    color: "#263D52",
+    fontSize: 13,
+    fontWeight: "800",
+  },
+  bestDateOptionHint: {
+    color: "#087E79",
+    fontSize: 11,
+    fontWeight: "800",
+  },
+  bestDatesCloseButton: {
+    minHeight: 40,
+    alignItems: "center",
+    justifyContent: "center",
+    borderRadius: 12,
+    backgroundColor: "#D5F7F0",
+  },
+  bestDatesCloseText: {
+    color: "#087E79",
+    fontSize: 12,
+    fontWeight: "900",
+  },
+  pollHint: {
+    color: "#5B7184",
+    fontSize: 12,
+    lineHeight: 18,
+    marginTop: 4,
+  },
+  openPollCalendarButton: {
+    minHeight: 42,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: "#D5F7F0",
+    borderWidth: 1,
+    borderColor: "#16B8AA",
+    borderRadius: 15,
+    paddingHorizontal: 12,
+    marginTop: 4,
+  },
+  compactPollCalendarButton: {
+    minHeight: 32,
+    alignSelf: "flex-end",
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: "#F1FAF8",
+    borderWidth: 1,
+    borderColor: "#B7EAE1",
+    borderRadius: 13,
+    paddingHorizontal: 11,
+    marginTop: 2,
+  },
+  openPollCalendarButtonText: {
+    color: "#087E79",
+    fontSize: 13,
+    fontWeight: "800",
+  },
   eventPhoto: {
     width: "100%",
     height: 150,
@@ -1424,6 +2364,22 @@ const styles = StyleSheet.create({
     lineHeight: 18,
     marginTop: 4,
   },
+  eventDetailProfileName: {
+    color: "#087E79",
+    fontSize: 13,
+    lineHeight: 18,
+    fontWeight: "700",
+  },
+  eventNameRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    marginTop: 4,
+  },
+  eventNameItem: {
+    flexDirection: "row",
+    alignItems: "center",
+  },
   createdLabel: {
     alignSelf: "flex-start",
     color: "#A41458",
@@ -1450,6 +2406,23 @@ const styles = StyleSheet.create({
   },
   deleteEventButtonText: {
     color: "#C21868",
+    fontSize: 12,
+    fontWeight: "800",
+  },
+  viewEventButton: {
+    minHeight: 36,
+    alignItems: "center",
+    justifyContent: "center",
+    alignSelf: "flex-start",
+    backgroundColor: "#D5F7F0",
+    borderWidth: 1,
+    borderColor: "#B7EAE1",
+    borderRadius: 13,
+    paddingHorizontal: 12,
+    marginTop: 9,
+  },
+  viewEventButtonText: {
+    color: "#087E79",
     fontSize: 12,
     fontWeight: "800",
   },

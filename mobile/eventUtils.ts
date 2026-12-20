@@ -1,5 +1,31 @@
 export type RepeatFrequency = "none" | "weekly" | "monthly" | "yearly";
 export type EventRsvpStatus = "pending" | "accepted" | "declined";
+export type AvailabilityPollStatus =
+  | "unset"
+  | "available"
+  | "unavailable"
+  | "tbc";
+export type AvailabilityPollPart = "morning" | "afternoon";
+export type AvailabilityPollDayResponse = Partial<
+  Record<AvailabilityPollPart, AvailabilityPollStatus>
+> & {
+  note?: string;
+};
+
+export type AvailabilityRequest = {
+  id: string;
+  title: string;
+  createdById: string;
+  createdByName: string;
+  startDate: string;
+  endDate: string;
+  inviteeIds: string[];
+  invitees: string[];
+  responses: Record<
+    string,
+    Record<string, AvailabilityPollDayResponse>
+  >;
+};
 
 export type PlannedEvent = {
   id: string;
@@ -15,6 +41,22 @@ export type PlannedEvent = {
   inviteeIds: string[];
   responses: Record<string, EventRsvpStatus>;
   recurrence: RepeatFrequency;
+};
+
+export type EventUpdate = {
+  id: string;
+  authorId: string;
+  authorName: string;
+  message: string;
+  createdAt: number;
+};
+
+export type EventChatMessage = {
+  id: string;
+  authorId: string;
+  authorName: string;
+  message: string;
+  createdAt: number;
 };
 
 function daysBetween(first: Date, second: Date) {
